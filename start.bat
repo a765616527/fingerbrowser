@@ -15,5 +15,5 @@ if errorlevel 1 (
 ".venv\Scripts\python.exe" -m fbrowser %*
 goto :eof
 :error
-echo Failed to install dependencies. Check your network and Python version (3.9+ required).
+echo Failed to install dependencies. Check your network and Python version (3.10+ required).
 pause

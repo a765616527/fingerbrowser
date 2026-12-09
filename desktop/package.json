@@ -1,9 +1,9 @@
 {
   "name": "fingerbrowser",
   "productName": "FingerBrowser",
-  "version": "0.2.0",
-  "description": "Camoufox 指纹浏览器",
-  "author": "FingerBrowser",
+  "version": "0.3.0",
+  "description": "基于 Camoufox 的开源指纹浏览器",
+  "author": "a765616527",
   "license": "MIT",
   "private": true,
   "main": "main.js",
@@ -20,7 +20,7 @@
   "build": {
     "appId": "app.fingerbrowser.desktop",
     "productName": "FingerBrowser",
-    "copyright": "FingerBrowser",
+    "copyright": "Copyright © 2026 a765616527",
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -80,5 +80,10 @@
       "icon": "build/icon.png",
       "category": "Network"
     }
+  },
+  "homepage": "https://github.com/a765616527/fingerbrowser",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/a765616527/fingerbrowser.git"
   }
 }
