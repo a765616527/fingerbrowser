@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from . import cookies as cookie_util
 from . import fingerprint as fpmod
-from . import paths, proxyutil, system
+from . import nodes, paths, proxyutil, singbox, system
 from .manager import BrowserManager, LaunchError, has_display
 from .schemas import (
     AppSettings,
@@ -39,6 +39,7 @@ from .schemas import (
     LocationsIn,
     SetupIn,
     StartIn,
+    SubscriptionIn,
 )
 from .store import Store
 
@@ -60,10 +61,10 @@ def _proxy_display(store: Store, proxy: Dict[str, Any]) -> Dict[str, Any]:
         saved = store.get_proxy(int(proxy["proxy_id"]))
         if saved:
             label = saved.get("name") or _mask_proxy(saved)
-            return {"mode": mode, "label": label, "check": saved.get("check")}
+            return {"mode": mode, "label": label, "check": saved.get("check"), "type": saved.get("type")}
         return {"mode": mode, "label": "(已删除的代理)", "check": None}
     if mode == "custom":
-        return {"mode": mode, "label": _mask_proxy(proxy), "check": None}
+        return {"mode": mode, "label": _mask_proxy(proxy), "check": None, "type": proxy.get("type")}
     return {"mode": "none", "label": "", "check": None}
 
 
@@ -137,8 +138,11 @@ class Ctx:
     def ensure_kernel(self) -> None:
         """Start the kernel download when it is missing."""
         try:
-            if not system.kernel_installed().get("installed"):
+            status = system.kernel_installed()
+            if not status.get("installed"):
                 system.install_kernel()
+            elif not status["singbox"]["installed"]:
+                system.install_singbox()  # kernels from before sing-box was bundled
         except Exception:  # noqa: BLE001
             log.exception("kernel check failed")
 
@@ -151,11 +155,55 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
     if paths.is_configured():
         ctx.open()
 
+    sub_locks: Dict[int, asyncio.Lock] = {}
+    sub_attempts: Dict[int, float] = {}
+
+    async def refresh_subscription(sub_id: int) -> Dict[str, Any]:
+        """Download a subscription and make its nodes match. Raises ProxyError."""
+        async with sub_locks.setdefault(sub_id, asyncio.Lock()):
+            sub = ctx.store.get_subscription(sub_id)
+            if not sub:
+                raise proxyutil.ProxyError("订阅不存在")
+            sub_attempts[sub_id] = time.time()
+            try:
+                got = await nodes.fetch(sub["url"], sub["user_agent"] or nodes.DEFAULT_USER_AGENT)
+                keep = [n for n in got["nodes"] if not nodes.excluded(n["name"], sub["exclude"])]
+                if not keep:
+                    # Keep what we have: an empty answer is usually a server hiccup.
+                    raise nodes.NodeError("订阅里没有可用的节点" + (f"（{got['errors'][0]}）" if got["errors"] else ""))
+            except proxyutil.ProxyError as exc:
+                ctx.store.set_subscription_state(sub_id, last_error=str(exc))
+                raise
+            stats = ctx.store.sync_subscription(sub_id, keep)
+            name = sub["name"] or got["title"] or (urlsplit(sub["url"]).hostname or "")
+            ctx.store.set_subscription_state(sub_id, userinfo=got["userinfo"], last_error="",
+                                             updated_at=time.time(), name=name)
+            return {**stats, "skipped": len(got["nodes"]) - len(keep), "unsupported": got["errors"],
+                    "subscription": ctx.store.get_subscription(sub_id)}
+
+    async def auto_refresh() -> None:
+        await asyncio.sleep(30)
+        while True:
+            if ctx.ready:
+                now = time.time()
+                for sub in ctx.store.list_subscriptions():
+                    hours = sub["interval_hours"]
+                    due = hours > 0 and now - (sub["updated_at"] or 0) >= hours * 3600
+                    # After a failure, wait half an hour before trying again.
+                    if due and now - sub_attempts.get(sub["id"], 0) >= 1800:
+                        try:
+                            await refresh_subscription(sub["id"])
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("subscription %s refresh failed: %s", sub["id"], exc)
+            await asyncio.sleep(600)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if ctx.ready:
             asyncio.get_running_loop().run_in_executor(None, ctx.ensure_kernel)
+        refresher = asyncio.create_task(auto_refresh())
         yield
+        refresher.cancel()
         if ctx.mgr:
             await ctx.mgr.stop_all()
 
@@ -209,6 +257,7 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
             "config_file": str(paths.config_file()),
             "kernel_job": system.kernel_job.snapshot(),
             "move_job": system.move_job.snapshot(),
+            "singbox_job": system.singbox_job.snapshot(),
         }
         if ctx.store is not None:
             out["data_dir"] = str(paths.data_dir())
@@ -261,13 +310,20 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
         system.install_kernel()
         return system.kernel_job.snapshot()
 
+    @app.post("/api/system/singbox/install")
+    async def singbox_install():
+        if not ctx.ready:
+            raise HTTPException(409, "请先设置存放位置")
+        system.install_singbox()
+        return system.singbox_job.snapshot()
+
     @app.post("/api/system/locations")
     async def change_locations(body: LocationsIn):
         if not ctx.ready:
             raise HTTPException(409, "当前无法修改位置")
         if ctx.mgr.running:
             raise HTTPException(400, "请先关闭所有运行中的环境")
-        if system.kernel_job.running:
+        if system.kernel_job.running or system.singbox_job.running:
             raise HTTPException(400, "内核正在下载，请等待完成后再修改")
         data_dir, kernel_dir = body.data_dir.strip(), body.kernel_dir.strip()
         same_data = os.path.normcase(os.path.abspath(data_dir)) == os.path.normcase(str(paths.data_dir()))
@@ -326,6 +382,8 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
             "data_dir": str(paths.data_dir()),
             "kernel_dir": str(paths.kernel_dir()),
             "catalog": catalog,
+            "singbox": singbox.VERSION,
+            "subscription_defaults": {"user_agent": nodes.DEFAULT_USER_AGENT, "exclude": nodes.DEFAULT_EXCLUDE},
         }
 
     @app.get("/api/settings")
@@ -393,22 +451,20 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
 
     @app.post("/api/proxies/import")
     async def import_proxies(body: ProxyImport):
-        created, errors = [], []
-        for n, line in enumerate(body.text.splitlines(), 1):
-            if not line.strip():
-                continue
-            try:
-                parsed = proxyutil.parse_proxy_line(line, body.type)
-            except proxyutil.ProxyError as exc:
-                errors.append(f"第 {n} 行：{exc}")
-                continue
-            created.append(ctx.store.create_proxy(parsed))
-        return {"created": len(created), "errors": errors}
+        """Proxies one per line, share links (ss:// vmess:// ...), or a whole
+        subscription body pasted in (Clash YAML, base64)."""
+        try:
+            items, errors = nodes.parse_many(body.text, body.type)
+        except proxyutil.ProxyError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        for item in items:
+            ctx.store.create_proxy(item)
+        return {"created": len(items), "errors": errors}
 
     @app.post("/api/proxies/parse")
     async def parse_proxy(text: str = Body(..., embed=True), type: str = Body("http", embed=True)):
         try:
-            return proxyutil.parse_proxy_line(text, type)
+            return nodes.parse_line(text.strip(), type if type in ("http", "https", "socks5") else "http")
         except proxyutil.ProxyError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -416,16 +472,66 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
     async def check_proxy_adhoc(body: ProxyCheckIn):
         if not body.host or not body.port:
             raise HTTPException(400, "代理主机和端口不能为空")
-        return await proxyutil.check_proxy(body.model_dump())
+        return await singbox.check(body.model_dump())
+
+    @app.post("/api/proxies/check-many")
+    async def check_proxies(ids: List[int] = Body(..., embed=True)):
+        proxies = ctx.store.get_proxies(ids[:200])
+        results = await singbox.check_many(proxies)
+        for proxy, result in zip(proxies, results):
+            ctx.store.set_proxy_check(proxy["id"], result)
+        return {str(p["id"]): r for p, r in zip(proxies, results)}
 
     @app.post("/api/proxies/{proxy_id}/check")
     async def check_proxy(proxy_id: int):
         saved = ctx.store.get_proxy(proxy_id)
         if not saved:
             raise HTTPException(404, "代理不存在")
-        result = await proxyutil.check_proxy(saved)
+        result = await singbox.check(saved)
         ctx.store.set_proxy_check(proxy_id, result)
         return result
+
+    # -------------------------------------------------------- subscriptions
+    @app.get("/api/subscriptions")
+    async def list_subscriptions():
+        return ctx.store.list_subscriptions()
+
+    @app.post("/api/subscriptions")
+    async def create_subscription(body: SubscriptionIn):
+        sub = ctx.store.create_subscription(body.model_dump())
+        try:
+            return await refresh_subscription(sub["id"])
+        except proxyutil.ProxyError as exc:
+            # Nothing to keep yet: let the user fix the address and try again.
+            ctx.store.delete_subscription(sub["id"])
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.put("/api/subscriptions/{sub_id}")
+    async def update_subscription(sub_id: int, body: SubscriptionIn):
+        old = ctx.store.get_subscription(sub_id)
+        if not old:
+            raise HTTPException(404, "订阅不存在")
+        sub = ctx.store.update_subscription(sub_id, body.model_dump())
+        if any(old[k] != sub[k] for k in ("url", "user_agent", "exclude")):
+            try:
+                return await refresh_subscription(sub_id)
+            except proxyutil.ProxyError as exc:
+                raise HTTPException(400, f"已保存，但更新节点失败：{exc}") from exc
+        return {"subscription": sub}
+
+    @app.post("/api/subscriptions/{sub_id}/refresh")
+    async def refresh_subscription_ep(sub_id: int):
+        if not ctx.store.get_subscription(sub_id):
+            raise HTTPException(404, "订阅不存在")
+        try:
+            return await refresh_subscription(sub_id)
+        except proxyutil.ProxyError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/api/subscriptions/{sub_id}")
+    async def delete_subscription(sub_id: int):
+        ctx.store.delete_subscription(sub_id)
+        return {"ok": True}
 
     # ---------------------------------------------------------- fingerprint
     @app.post("/api/fingerprint/preview")
@@ -481,7 +587,9 @@ def create_app(bind_host: str = "127.0.0.1", shutdown: Optional[Callable[[], Non
         for n, line in enumerate(body.proxy_lines.splitlines(), 1):
             if line.strip():
                 try:
-                    proxies.append(proxyutil.parse_proxy_line(line, body.proxy.type))
+                    plain = body.proxy.type if body.proxy.type in ("http", "https", "socks5") else "http"
+                    item = nodes.parse_line(line.strip(), plain)
+                    proxies.append({k: item.get(k) for k in ("type", "host", "port", "username", "password", "outbound")})
                 except proxyutil.ProxyError as exc:
                     raise HTTPException(400, f"代理第 {n} 行：{exc}") from exc
         created = []

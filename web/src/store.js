@@ -6,6 +6,7 @@ export const shared = reactive({
   meta: null,
   groups: [],
   proxies: [],
+  subscriptions: [],
   system: null, // /api/system/status
   runningCount: 0,
 })
@@ -26,6 +27,11 @@ export async function loadGroups() {
 export async function loadProxies() {
   shared.proxies = await api.get('/api/proxies')
   return shared.proxies
+}
+
+export async function loadSubscriptions() {
+  shared.subscriptions = await api.get('/api/subscriptions')
+  return shared.subscriptions
 }
 
 export async function loadSystem() {

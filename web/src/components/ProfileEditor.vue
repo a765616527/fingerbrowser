@@ -1,8 +1,8 @@
 <script setup>
 import { ref, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
-import { api, flag, OS_LABEL } from '../api'
-import { shared, loadGroups, loadProxies, loadMeta } from '../store'
+import { api, flag, OS_LABEL, proxyLabel } from '../api'
+import { shared, loadGroups, loadProxies, loadSubscriptions, loadMeta } from '../store'
 import ProxyForm from './ProxyForm.vue'
 
 const emit = defineEmits(['saved'])
@@ -25,7 +25,7 @@ const DEFAULT_SETTINGS = () => ({
 
 const form = reactive({
   name: '', group_id: null, remark: '', tags: [],
-  proxy: { mode: 'none', proxy_id: null, type: 'http', host: '', port: null, username: '', password: '' },
+  proxy: { mode: 'none', proxy_id: null, type: 'http', host: '', port: null, username: '', password: '', outbound: null },
   settings: DEFAULT_SETTINGS(),
   fingerprint: null,
   cookies: '',
@@ -47,13 +47,13 @@ async function open(id = null) {
   editId.value = id
   detail.value = null
   if (!shared.meta) await loadMeta().catch(() => {})
-  loadGroups(); loadProxies()
+  loadGroups(); loadProxies(); loadSubscriptions()
   if (id) {
     const p = await api.get(`/api/profiles/${id}`)
     detail.value = p
     Object.assign(form, {
       name: p.name, group_id: p.group_id, remark: p.remark, tags: [...p.tags],
-      proxy: { mode: 'none', proxy_id: null, type: 'http', host: '', port: null, username: '', password: '', ...p.proxy },
+      proxy: { mode: 'none', proxy_id: null, type: 'http', host: '', port: null, username: '', password: '', outbound: null, ...p.proxy },
       settings: { ...DEFAULT_SETTINGS(), ...p.settings },
       fingerprint: p.fingerprint, cookies: '', count: 1, proxy_lines: '',
     })
@@ -61,7 +61,7 @@ async function open(id = null) {
   } else {
     Object.assign(form, {
       name: '', group_id: null, remark: '', tags: [],
-      proxy: { mode: 'none', proxy_id: null, type: 'http', host: '', port: null, username: '', password: '' },
+      proxy: { mode: 'none', proxy_id: null, type: 'http', host: '', port: null, username: '', password: '', outbound: null },
       settings: DEFAULT_SETTINGS(), fingerprint: null, cookies: '', count: 1, proxy_lines: '',
     })
     summary.value = {}
@@ -161,6 +161,18 @@ async function addGroup() {
 }
 
 const last = computed(() => detail.value?.last_config)
+
+// Saved proxies grouped by where they came from, filtered by what was typed.
+const proxyQuery = ref('')
+const proxyGroups = computed(() => {
+  const q = proxyQuery.value.trim().toLowerCase()
+  const hit = (p) => !q || [p.name, p.host, proxyLabel(p.type), p.check?.ip].some((v) => String(v || '').toLowerCase().includes(q))
+  const groups = [{ key: 'manual', label: '手动添加', items: shared.proxies.filter((p) => !p.subscription_id && hit(p)) }]
+  for (const s of shared.subscriptions) {
+    groups.push({ key: `s${s.id}`, label: s.name || '未命名订阅', items: shared.proxies.filter((p) => p.subscription_id === s.id && hit(p)) })
+  }
+  return groups.filter((g) => g.items.length)
+})
 defineExpose({ open })
 </script>
 
@@ -213,19 +225,26 @@ defineExpose({ open })
             </el-radio-group>
           </el-form-item>
           <el-form-item v-if="form.proxy.mode === 'saved'" label="选择代理">
-            <el-select v-model="form.proxy.proxy_id" filterable placeholder="选择已保存的代理" style="width: 100%">
-              <el-option v-for="p in shared.proxies" :key="p.id" :value="p.id" :label="`#${p.id} ${p.name || ''} ${p.type}://${p.host}:${p.port}`">
-                <span>#{{ p.id }} {{ p.name }} <span class="mono">{{ p.type }}://{{ p.host }}:{{ p.port }}</span></span>
-                <span v-if="p.check?.ok" class="muted small" style="float: right">{{ flag(p.check.country_code) }} {{ p.check.ip }}</span>
-              </el-option>
+            <el-select v-model="form.proxy.proxy_id" filterable placeholder="搜索名称、地址或协议" style="width: 100%"
+                       :filter-method="(q) => (proxyQuery = q)" @visible-change="(v) => v || (proxyQuery = '')">
+              <el-option-group v-for="g in proxyGroups" :key="g.key" :label="g.label">
+                <el-option v-for="p in g.items" :key="p.id" :value="p.id" :label="p.name || `${p.host}:${p.port}`">
+                  <div class="popt">
+                    <span class="ptype">{{ proxyLabel(p.type) }}</span>
+                    <span class="ellipsis">{{ p.name || `${p.host}:${p.port}` }}</span>
+                    <span v-if="p.check?.ok" class="popt-ip muted small">{{ flag(p.check.country_code) }} {{ p.check.ip }}</span>
+                    <span v-else-if="p.check" class="popt-ip small bad">不可用</span>
+                  </div>
+                </el-option>
+              </el-option-group>
             </el-select>
           </el-form-item>
           <ProxyForm v-if="form.proxy.mode === 'custom'" v-model="form.proxy" />
           <template v-if="!isEdit && form.count > 1">
             <el-form-item label="批量代理">
               <el-input v-model="form.proxy_lines" type="textarea" :rows="5" class="mono"
-                        placeholder="可选：每行一个代理，批量创建的环境依次轮流使用&#10;host:port:user:pass&#10;socks5://user:pass@host:port" />
-              <div class="hint">填写后将覆盖上面的代理设置；未写协议的行使用「代理类型」（{{ form.proxy.type }}）。</div>
+                        placeholder="可选：每行一个代理或节点链接，批量创建的环境依次轮流使用&#10;host:port:user:pass&#10;socks5://user:pass@host:port&#10;vmess://…  trojan://…  hy2://…" />
+              <div class="hint">填写后将覆盖上面的代理设置；没写协议的行按 {{ ['http', 'https', 'socks5'].includes(form.proxy.type) ? form.proxy.type.toUpperCase() : 'HTTP' }} 代理处理。</div>
             </el-form-item>
           </template>
           <el-alert type="info" :closable="false" show-icon style="margin-top: 8px"
@@ -402,6 +421,10 @@ defineExpose({ open })
 </template>
 
 <style scoped>
+.popt { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.popt .ellipsis { flex: 1; min-width: 0; }
+.popt-ip { flex-shrink: 0; }
+.popt .bad { color: var(--danger); }
 .editor-tabs { padding: 0 22px; }
 .editor-tabs :deep(.el-tabs__content) { padding: 8px 2px 24px; }
 .fp-card { background: #f7f8f9; border: 1px solid var(--rule); border-radius: 10px; padding: 12px 14px; margin-bottom: 8px; }

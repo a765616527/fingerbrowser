@@ -80,3 +80,35 @@ export function download(filename, content) {
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 1000)
 }
+
+// Proxy and airport-node protocols as people know them.
+export const PROXY_LABEL = {
+  http: 'HTTP', https: 'HTTPS', socks5: 'SOCKS5', shadowsocks: 'SS', vmess: 'VMess', vless: 'VLESS',
+  trojan: 'Trojan', hysteria: 'Hysteria', hysteria2: 'Hysteria2', tuic: 'TUIC', anytls: 'AnyTLS',
+}
+export const proxyLabel = (type) => PROXY_LABEL[type] || String(type || '').toUpperCase()
+
+/** Transport and security of a node, e.g. "ws · tls" or "reality". */
+export function nodeDetail(o) {
+  if (!o) return ''
+  const bits = []
+  if (o.transport?.type) bits.push(o.transport.type)
+  if (o.tls?.reality?.enabled) bits.push('reality')
+  else if (o.tls?.enabled && ['vmess', 'vless'].includes(o.type)) bits.push('tls')
+  if (o.plugin) bits.push(o.plugin)
+  if (o.obfs) bits.push('obfs')
+  return bits.join(' · ')
+}
+
+export function fmtBytes(n) {
+  if (n == null) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let i = 0
+  let v = Number(n)
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++ }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
+}
+
+export function fmtDate(ts) {
+  return ts ? new Date(ts * 1000).toLocaleDateString() : '—'
+}

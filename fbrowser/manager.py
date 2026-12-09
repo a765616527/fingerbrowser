@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import cookies as cookie_util
 from . import fingerprint as fpmod
-from . import paths, proxyutil
+from . import paths, proxyutil, singbox
 from .schemas import AppSettings, FingerprintSettings
 from .store import Store
 
@@ -45,6 +45,7 @@ class Running:
     started_at: float = field(default_factory=time.time)
     mode: str = "headful"
     relay: Optional[proxyutil.SocksRelay] = None
+    bridge: Optional[singbox.Bridge] = None
     exit_ip: Optional[str] = None
     exit_geo: Dict[str, Any] = field(default_factory=dict)
     notes: List[str] = field(default_factory=list)
@@ -54,6 +55,8 @@ class Running:
     ready: threading.Event = field(default_factory=threading.Event)
     ready_event: Optional[Dict[str, Any]] = None
     stopping: bool = False
+    launch_geo: Optional[Dict[str, Any]] = None
+    launch_opts: Dict[str, Any] = field(default_factory=dict)
 
     def info(self) -> Dict[str, Any]:
         return {
@@ -163,6 +166,33 @@ class BrowserManager:
             self.store.update_profile(profile_id, {"fingerprint": fingerprint})
 
         proxy = self._resolve_proxy(profile)
+        relay = None
+        bridge = None
+        try:
+            # What the browser (and the exit-IP lookup) actually connects to.
+            upstream = proxy
+            if proxy and proxy.get("outbound"):
+                # An airport node: a local sing-box turns it into an HTTP proxy.
+                bridge = singbox.Bridge([proxy["outbound"]], auth=True)
+                try:
+                    await asyncio.to_thread(bridge.start)
+                except proxyutil.ProxyError as exc:
+                    raise LaunchError(f"节点启动失败：{exc}") from exc
+                upstream = bridge.proxy()
+            elif proxyutil.needs_relay(proxy):
+                relay = proxyutil.SocksRelay(proxy)
+                port = await asyncio.to_thread(relay.start)
+                upstream = {"type": "socks5", "host": "127.0.0.1", "port": port}
+            run = await self._launch(profile_id, profile, app, settings, fingerprint, upstream, headless, start_urls)
+        except BaseException:
+            if relay:
+                relay.stop()
+            if bridge:
+                await asyncio.to_thread(bridge.stop)
+            raise
+        return self._started(profile_id, run, relay, bridge)
+
+    async def _launch(self, profile_id, profile, app, settings, fingerprint, proxy, headless, start_urls) -> Running:
         wants_geo = (
             settings.timezone_mode == "auto"
             or settings.locale_mode == "auto"
@@ -192,45 +222,38 @@ class BrowserManager:
         if mode == "virtual":
             virtual = await asyncio.to_thread(self._virtual_display)
 
-        relay = None
-        pw_proxy = None
-        if proxy:
-            if proxyutil.needs_relay(proxy):
-                relay = proxyutil.SocksRelay(proxy)
-                port = await asyncio.to_thread(relay.start)
-                pw_proxy = {"server": f"socks5://127.0.0.1:{port}"}
-            else:
-                pw_proxy = proxyutil.playwright_proxy(proxy)
-
+        pw_proxy = proxyutil.playwright_proxy(proxy) if proxy else None
+        kwargs = fpmod.build_kwargs(settings, fingerprint, pw_proxy, geo, mode == "headless", virtual)
         try:
-            kwargs = fpmod.build_kwargs(settings, fingerprint, pw_proxy, geo, mode == "headless", virtual)
-            try:
-                opts, warn_notes = await asyncio.to_thread(fpmod.camoufox_options, kwargs)
-            except Exception as exc:  # noqa: BLE001 - surface Camoufox's reason
-                raise LaunchError(f"生成启动参数失败：{type(exc).__name__}: {exc}") from exc
-            notes += [n for n in warn_notes if "proxy_without_geoip" not in n]
-            user_dir = paths.profile_dir(profile_id)
-            user_dir.mkdir(parents=True, exist_ok=True)
-            params = fpmod.server_params(opts, str(user_dir), app.launch_timeout * 1000)
+            opts, warn_notes = await asyncio.to_thread(fpmod.camoufox_options, kwargs)
+        except Exception as exc:  # noqa: BLE001 - surface Camoufox's reason
+            raise LaunchError(f"生成启动参数失败：{type(exc).__name__}: {exc}") from exc
+        notes += [n for n in warn_notes if "proxy_without_geoip" not in n]
+        user_dir = paths.profile_dir(profile_id)
+        user_dir.mkdir(parents=True, exist_ok=True)
+        params = fpmod.server_params(opts, str(user_dir), app.launch_timeout * 1000)
 
-            # Clamped again: a queued cookie's lifetime is counted from now.
-            pending = cookie_util.clamp(profile.get("pending_cookies") or [])
-            urls = settings.start_urls if start_urls is None else start_urls
-            frame = {"options": params, "cookies": pending, "startUrls": urls}
+        # Clamped again: a queued cookie's lifetime is counted from now.
+        pending = cookie_util.clamp(profile.get("pending_cookies") or [])
+        urls = settings.start_urls if start_urls is None else start_urls
+        frame = {"options": params, "cookies": pending, "startUrls": urls}
 
-            run = await asyncio.to_thread(
-                self._spawn, profile_id, frame, settings.cpu_mode == "pin", opts, app.launch_timeout
-            )
-        except BaseException:
-            if relay:
-                relay.stop()
-            raise
-
-        run.relay = relay
+        run = await asyncio.to_thread(
+            self._spawn, profile_id, frame, settings.cpu_mode == "pin", opts, app.launch_timeout
+        )
         run.mode = mode
         run.exit_ip = (geo or {}).get("ip")
         run.exit_geo = {k: (geo or {}).get(k) for k in ("country_code", "timezone", "city") if (geo or {}).get(k)}
         run.notes[:0] = notes  # launcher.js may already have reported post-launch errors
+        run.launch_geo = geo
+        run.launch_opts = opts
+        return run
+
+    def _started(self, profile_id: str, run: Running, relay, bridge) -> Dict[str, Any]:
+        geo = run.launch_geo
+        opts = run.launch_opts
+        run.relay = relay
+        run.bridge = bridge
         run.loop = asyncio.get_running_loop()
         self.running[profile_id] = run
         # Queued cookies go in with this launch; the reader drops them from the
@@ -332,6 +355,8 @@ class BrowserManager:
             self.store.update_profile(run.profile_id, {"last_closed_at": time.time()}, touch=False)
         if run.relay:
             run.relay.stop()
+        if run.bridge:
+            run.bridge.stop()
         for fut in list(run.replies.values()):
             if run.loop:
                 run.loop.call_soon_threadsafe(lambda f=fut: f.done() or f.set_result({"error": "browser closed"}))

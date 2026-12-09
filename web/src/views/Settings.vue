@@ -16,6 +16,22 @@ onMounted(async () => {
 onActivated(() => loadSystem())
 
 const sys = computed(() => shared.system || {})
+const sbJob = computed(() => sys.value.singbox_job || {})
+const sbPct = computed(() => (sbJob.value.total ? Math.floor((sbJob.value.downloaded / sbJob.value.total) * 100) : null))
+let sbTimer = null
+
+async function installSingbox() {
+  await api.post('/api/system/singbox/install')
+  await loadSystem()
+  clearInterval(sbTimer)
+  sbTimer = setInterval(async () => {
+    await loadSystem()
+    if (sbJob.value.state !== 'running') {
+      clearInterval(sbTimer)
+      if (sbJob.value.state === 'done') ElMessage.success('sing-box 已就绪')
+    }
+  }, 1000)
+}
 const loc = reactive({ visible: false, data_dir: '', kernel_dir: '', move: true, busy: false, error: '' })
 const locChecks = reactive({ data: null, kernel: null })
 const dataChanged = computed(() => loc.data_dir.trim() && loc.data_dir.trim() !== sys.value.data_dir)
@@ -162,6 +178,18 @@ const endpoints = [
             <div class="loc" v-if="sys.kernel">
               <div class="loc-label">内核版本</div>
               <div class="loc-path">{{ sys.kernel.installed ? `Camoufox ${sys.kernel.version || ''}` : '未安装' }}</div>
+            </div>
+            <div class="loc" v-if="sys.kernel?.singbox">
+              <div class="loc-label">sing-box</div>
+              <div class="loc-path">
+                <template v-if="sbJob.state === 'running'">正在下载{{ sbPct != null ? `，${sbPct}%` : '' }}</template>
+                <template v-else-if="sys.kernel.singbox.installed">{{ sys.kernel.singbox.version }}<span class="muted">，用于连接机场节点</span></template>
+                <template v-else>
+                  未安装<span class="muted">，使用机场节点时会自动下载</span>
+                  <div v-if="sbJob.state === 'error'" class="loc-err">{{ sbJob.error }}</div>
+                </template>
+              </div>
+              <el-button v-if="!sys.kernel.singbox.installed && sbJob.state !== 'running'" link type="primary" @click="installSingbox">下载</el-button>
             </div>
             <el-button style="margin-top: 14px" @click="openLoc">更改位置</el-button>
           </div>

@@ -37,16 +37,16 @@ def parse_proxy_line(line: str, default_type: str = "http") -> Dict[str, Any]:
     """
     raw = line.strip()
     if not raw:
-        raise ProxyError("empty proxy line")
+        raise ProxyError("空行")
     ptype = default_type
     if "://" in raw:
         parts = urlsplit(raw)
         scheme = parts.scheme.lower()
         if scheme not in PROXY_SCHEMES:
-            raise ProxyError(f"unsupported proxy scheme: {scheme}")
+            raise ProxyError(f"不支持的代理协议：{scheme}")
         ptype = "socks5" if scheme.startswith("socks5") else scheme
         if not parts.hostname or not parts.port:
-            raise ProxyError(f"proxy needs host and port: {raw}")
+            raise ProxyError(f"缺少主机或端口：{raw}")
         return {
             "type": ptype,
             "host": parts.hostname,
@@ -71,7 +71,7 @@ def parse_proxy_line(line: str, default_type: str = "http") -> Dict[str, Any]:
         host = host.strip().strip("[]")
         if host and port.strip().isdigit() and 0 < int(port) < 65536 and "@" not in host:
             return {"type": ptype, "host": host, "port": int(port), "username": user, "password": password}
-    raise ProxyError(f"cannot parse proxy: {raw}")
+    raise ProxyError(f"无法识别：{raw}")
 
 
 def proxy_url(proxy: Dict[str, Any]) -> str:

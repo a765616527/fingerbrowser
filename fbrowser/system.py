@@ -135,7 +135,7 @@ def kernel_installed() -> Dict[str, Any]:
 
         path = camoufox_path(download_if_missing=False)
     except Exception as exc:  # noqa: BLE001 - missing or outdated
-        return {"installed": False, "reason": f"{type(exc).__name__}"}
+        return {"installed": False, "reason": f"{type(exc).__name__}", "singbox": singbox_status()}
     try:
         from camoufox.geolocation import get_mmdb_path
 
@@ -149,7 +149,14 @@ def kernel_installed() -> Dict[str, Any]:
         version = resolve_verstr(None)
     except Exception:  # noqa: BLE001
         pass
-    return {"installed": geoip, "browser": True, "geoip": geoip, "path": str(path), "version": version}
+    return {"installed": geoip, "browser": True, "geoip": geoip, "path": str(path), "version": version,
+            "singbox": singbox_status()}
+
+
+def singbox_status() -> Dict[str, Any]:
+    from . import singbox
+
+    return {"installed": singbox.installed(), "version": singbox.VERSION, "path": str(singbox.binary_path())}
 
 
 class Job:
@@ -201,8 +208,22 @@ PHASES = {
     "extract": "解压浏览器内核",
     "geoip": "下载 IP 地理库",
     "model": "下载指纹模型",
+    "singbox": "下载 sing-box（机场节点）",
     "prepare": "准备中",
 }
+
+
+singbox_job = Job()
+
+
+def install_singbox() -> bool:
+    """Download sing-box alone (kernels installed before it was bundled)."""
+    from . import singbox
+
+    def run() -> None:
+        singbox.install(lambda done, total: singbox_job.update(downloaded=done, total=total))
+
+    return singbox_job.start(run, downloaded=0, total=0)
 
 
 def install_kernel() -> bool:
@@ -232,11 +253,26 @@ def _install_kernel() -> None:
     def progress(done: int, total: int) -> None:
         kernel_job.update(downloaded=done, total=total)
 
+    in_flight = []
+    in_flight_lock = threading.Lock()
+
     def hooked_webdl(url, desc=None, buffer=None, bar=True, progress_callback=None):
         lower = url.lower()
         phase = "geoip" if ("geoip" in lower or "mmdb" in lower) else ("model" if "fingerprint" in lower else "browser")
+        with in_flight_lock:
+            # Creating a profile meanwhile fetches the fingerprint model on its
+            # own thread: that one must not take over the progress shown.
+            quiet = bool(in_flight)
+            if not quiet:
+                in_flight.append(phase)
+        if quiet:
+            return originals["webdl"](url, desc=desc, buffer=buffer, bar=False, progress_callback=progress_callback)
         kernel_job.update(phase=phase, phase_label=PHASES[phase], downloaded=0, total=0)
-        return originals["webdl"](url, desc=desc, buffer=buffer, bar=False, progress_callback=progress)
+        try:
+            return originals["webdl"](url, desc=desc, buffer=buffer, bar=False, progress_callback=progress)
+        finally:
+            with in_flight_lock:
+                in_flight.clear()
 
     def hooked_unzip(*args, **kwargs):
         kernel_job.update(phase="extract", phase_label=PHASES["extract"])
@@ -270,6 +306,16 @@ def _install_kernel() -> None:
     status = kernel_installed()
     if not status.get("installed"):
         raise RuntimeError(f"安装后仍未检测到内核：{status}")
+    # sing-box is only needed for airport nodes: a failure here does not fail
+    # the install (it is fetched again the first time a node is used).
+    from . import singbox
+
+    kernel_job.update(phase="singbox", phase_label=PHASES["singbox"], downloaded=0, total=0)
+    try:
+        singbox.install(progress)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("sing-box download failed: %s", exc)
+        kernel_job.update(singbox_error=str(exc))
 
 
 # ------------------------------------------------------------- moving data

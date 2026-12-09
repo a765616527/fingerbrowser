@@ -2,9 +2,14 @@
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-ProxyType = Literal["http", "https", "socks5"]
+from .nodes import DEFAULT_EXCLUDE, NODE_TYPES
+
+PlainProxyType = Literal["http", "https", "socks5"]
+# Airport node protocols, carried out by sing-box (see nodes.NODE_TYPES).
+ProxyType = Literal["http", "https", "socks5", "shadowsocks", "vmess", "vless", "trojan", "hysteria",
+                    "hysteria2", "tuic", "anytls"]
 OsName = Literal["windows", "macos", "linux"]
 
 
@@ -14,11 +19,30 @@ class ProxyFields(BaseModel):
     port: Optional[int] = None
     username: str = ""
     password: str = ""
+    # A node: its sing-box outbound (from a share link or subscription).
+    outbound: Optional[Dict[str, Any]] = None
 
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str) -> str:
         return (v or "").strip()
+
+    @model_validator(mode="after")
+    def _node_fields(self):
+        if self.outbound:
+            kind = self.outbound.get("type")
+            if kind not in NODE_TYPES:
+                raise ValueError(f"不支持的节点类型：{kind}")
+            self.outbound = {k: v for k, v in self.outbound.items() if k not in ("tag", "detour")}
+            self.type = kind
+            self.host = str(self.outbound.get("server") or "").strip()
+            self.port = self.outbound.get("server_port")
+            self.username = self.password = ""
+        elif self.type not in ("http", "https", "socks5"):
+            if getattr(self, "mode", "custom") == "custom":
+                raise ValueError("节点缺少配置，请重新粘贴节点链接")
+            self.type = "http"  # leftover from an earlier custom node; unused in this mode
+        return self
 
 
 class ProfileProxy(ProxyFields):
@@ -141,11 +165,37 @@ class ProxyIn(ProxyFields):
 
 class ProxyImport(BaseModel):
     text: str
-    type: ProxyType = "http"
+    type: PlainProxyType = "http"
 
 
 class ProxyCheckIn(ProxyFields):
     pass
+
+
+class SubscriptionIn(BaseModel):
+    name: str = ""
+    url: str
+    user_agent: str = ""
+    # Nodes whose name matches are skipped (airports list traffic left,
+    # expiry and their website as fake nodes).
+    exclude: str = DEFAULT_EXCLUDE
+    interval_hours: int = Field(24, ge=0, le=24 * 30)
+
+    @field_validator("url", "name", "user_agent", "exclude")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return (v or "").strip()
+
+    @field_validator("exclude")
+    @classmethod
+    def _regex(cls, v: str) -> str:
+        import re
+
+        try:
+            re.compile(v)
+        except re.error as exc:
+            raise ValueError(f"排除规则不是有效的正则表达式：{exc}") from None
+        return v
 
 
 class FingerprintPreviewIn(BaseModel):

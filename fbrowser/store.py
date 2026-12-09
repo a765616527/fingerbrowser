@@ -48,6 +48,18 @@ CREATE TABLE IF NOT EXISTS profiles (
     last_opened_at REAL,
     last_closed_at REAL
 );
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    exclude TEXT NOT NULL DEFAULT '',
+    interval_hours INTEGER NOT NULL DEFAULT 24,
+    userinfo_json TEXT,
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at REAL,
+    created_at REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -63,7 +75,16 @@ _JSON_COLUMNS = {
     "last_config_json": "last_config",
     "last_geo_json": "last_geo",
     "check_json": "check",
+    "outbound_json": "outbound",
+    "userinfo_json": "userinfo",
 }
+
+# Columns added after the first release: (table, column, definition).
+_MIGRATIONS = (
+    ("proxies", "outbound_json", "TEXT"),
+    ("proxies", "subscription_id", "INTEGER"),
+    ("proxies", "position", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 
 def _dumps(value: Any) -> Optional[str]:
@@ -96,6 +117,11 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA foreign_keys=ON")
         self._db.executescript(SCHEMA)
+        for table, column, definition in _MIGRATIONS:
+            have = {r["name"] for r in self._db.execute(f"PRAGMA table_info({table})")}
+            if column not in have:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        self._db.execute("CREATE INDEX IF NOT EXISTS proxies_sub ON proxies(subscription_id, position)")
         self._db.commit()
 
     def close(self) -> None:
@@ -155,47 +181,55 @@ class Store:
             self._db.commit()
 
     # ----------------------------------------------------------------- proxies
+    _PROFILES_USING = (
+        "(SELECT COUNT(*) FROM profiles p WHERE json_extract(p.proxy_json, '$.mode')='saved' "
+        "AND json_extract(p.proxy_json, '$.proxy_id')=x.id)"
+    )
+
     def list_proxies(self) -> List[Dict[str, Any]]:
         return self._all(
-            "SELECT x.*, (SELECT COUNT(*) FROM profiles p "
-            "  WHERE json_extract(p.proxy_json, '$.mode')='saved' "
-            "  AND json_extract(p.proxy_json, '$.proxy_id')=x.id) AS profile_count "
-            "FROM proxies x ORDER BY x.id"
+            f"SELECT x.*, {self._PROFILES_USING} AS profile_count, s.name AS subscription_name "
+            "FROM proxies x LEFT JOIN subscriptions s ON s.id=x.subscription_id "
+            "ORDER BY x.subscription_id IS NOT NULL, x.subscription_id, x.position, x.id"
         )
 
     def get_proxy(self, proxy_id: int) -> Optional[Dict[str, Any]]:
         return self._one("SELECT * FROM proxies WHERE id=?", (proxy_id,))
 
-    def create_proxy(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    def get_proxies(self, ids: List[int]) -> List[Dict[str, Any]]:
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        return self._all(f"SELECT * FROM proxies WHERE id IN ({marks}) ORDER BY id", ids)
+
+    @staticmethod
+    def _proxy_values(data: Dict[str, Any]) -> tuple:
+        return (
+            data.get("name", ""),
+            data.get("type", "http"),
+            data["host"],
+            int(data["port"]),
+            data.get("username", ""),
+            data.get("password", ""),
+            data.get("remark", ""),
+            _dumps(data.get("outbound")),
+        )
+
+    def create_proxy(self, data: Dict[str, Any], subscription_id: Optional[int] = None, position: int = 0) -> Dict[str, Any]:
         cur = self._exec(
-            "INSERT INTO proxies(name, type, host, port, username, password, remark, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                data.get("name", ""),
-                data.get("type", "http"),
-                data["host"],
-                int(data["port"]),
-                data.get("username", ""),
-                data.get("password", ""),
-                data.get("remark", ""),
-                time.time(),
-            ),
+            "INSERT INTO proxies(name, type, host, port, username, password, remark, outbound_json, "
+            "subscription_id, position, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*self._proxy_values(data), subscription_id, position, time.time()),
         )
         return self.get_proxy(cur.lastrowid)  # type: ignore[arg-type,return-value]
 
     def update_proxy(self, proxy_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        old = self.get_proxy(proxy_id) or {}
+        moved = any(old.get(k) != data.get(k) for k in ("type", "host", "port", "outbound"))
         self._exec(
-            "UPDATE proxies SET name=?, type=?, host=?, port=?, username=?, password=?, remark=? WHERE id=?",
-            (
-                data.get("name", ""),
-                data.get("type", "http"),
-                data["host"],
-                int(data["port"]),
-                data.get("username", ""),
-                data.get("password", ""),
-                data.get("remark", ""),
-                proxy_id,
-            ),
+            "UPDATE proxies SET name=?, type=?, host=?, port=?, username=?, password=?, remark=?, outbound_json=?"
+            + (", check_json=NULL" if moved else "") + " WHERE id=?",
+            (*self._proxy_values(data), proxy_id),
         )
         return self.get_proxy(proxy_id)
 
@@ -204,6 +238,92 @@ class Store:
 
     def delete_proxy(self, proxy_id: int) -> None:
         self._exec("DELETE FROM proxies WHERE id=?", (proxy_id,))
+
+    # ----------------------------------------------------------- subscriptions
+    def list_subscriptions(self) -> List[Dict[str, Any]]:
+        return self._all(
+            "SELECT s.*, (SELECT COUNT(*) FROM proxies x WHERE x.subscription_id=s.id) AS node_count, "
+            f"(SELECT COALESCE(SUM({self._PROFILES_USING}), 0) FROM proxies x WHERE x.subscription_id=s.id) "
+            "AS profile_count FROM subscriptions s ORDER BY s.id"
+        )
+
+    def get_subscription(self, sub_id: int) -> Optional[Dict[str, Any]]:
+        return self._one("SELECT * FROM subscriptions WHERE id=?", (sub_id,))
+
+    def create_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        cur = self._exec(
+            "INSERT INTO subscriptions(name, url, user_agent, exclude, interval_hours, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (data.get("name", ""), data["url"], data.get("user_agent", ""), data.get("exclude", ""),
+             int(data.get("interval_hours", 24)), time.time()),
+        )
+        return self.get_subscription(cur.lastrowid)  # type: ignore[arg-type,return-value]
+
+    def update_subscription(self, sub_id: int, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        self._exec(
+            "UPDATE subscriptions SET name=?, url=?, user_agent=?, exclude=?, interval_hours=? WHERE id=?",
+            (data.get("name", ""), data["url"], data.get("user_agent", ""), data.get("exclude", ""),
+             int(data.get("interval_hours", 24)), sub_id),
+        )
+        return self.get_subscription(sub_id)
+
+    def set_subscription_state(self, sub_id: int, **fields: Any) -> None:
+        cols = {"userinfo": "userinfo_json", "last_error": "last_error", "updated_at": "updated_at", "name": "name"}
+        sets = [f"{cols[k]}=?" for k in fields]
+        values = [_dumps(v) if k == "userinfo" else v for k, v in fields.items()]
+        self._exec(f"UPDATE subscriptions SET {', '.join(sets)} WHERE id=?", (*values, sub_id))
+
+    def delete_subscription(self, sub_id: int) -> None:
+        with self._lock:
+            self._db.execute("DELETE FROM proxies WHERE subscription_id=?", (sub_id,))
+            self._db.execute("DELETE FROM subscriptions WHERE id=?", (sub_id,))
+            self._db.commit()
+
+    def sync_subscription(self, sub_id: int, nodes: List[Dict[str, Any]]) -> Dict[str, int]:
+        """Make the subscription's proxies match `nodes`. A node that is still
+        there (same name, else same protocol + address) keeps its id, so the
+        environments using it keep working."""
+        with self._lock:
+            existing = [_row(r) for r in self._db.execute(
+                "SELECT * FROM proxies WHERE subscription_id=? ORDER BY position, id", (sub_id,))]
+            by_name: Dict[str, List[Dict[str, Any]]] = {}
+            by_addr: Dict[tuple, List[Dict[str, Any]]] = {}
+            for row in existing:
+                by_name.setdefault(row["name"], []).append(row)  # type: ignore[index]
+                by_addr.setdefault((row["type"], row["host"], row["port"]), []).append(row)  # type: ignore[index]
+            used: set = set()
+            added = updated = 0
+            now = time.time()
+            for position, node in enumerate(nodes):
+                match = next((r for r in by_name.get(node["name"], []) if r["id"] not in used), None) or next(
+                    (r for r in by_addr.get((node["type"], node["host"], node["port"]), []) if r["id"] not in used),
+                    None)
+                values = self._proxy_values(node)
+                if match:
+                    used.add(match["id"])
+                    moved = any(match.get(k) != node.get(k) for k in ("type", "host", "port", "outbound"))
+                    self._db.execute(
+                        "UPDATE proxies SET name=?, type=?, host=?, port=?, username=?, password=?, remark=?, "
+                        "outbound_json=?, position=?" + (", check_json=NULL" if moved else "") + " WHERE id=?",
+                        (*values[:6], match.get("remark", ""), values[7], position, match["id"]),
+                    )
+                    updated += 1
+                else:
+                    self._db.execute(
+                        "INSERT INTO proxies(name, type, host, port, username, password, remark, outbound_json, "
+                        "subscription_id, position, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (*values, sub_id, position, now),
+                    )
+                    added += 1
+            gone = [r["id"] for r in existing if r["id"] not in used]  # type: ignore[index]
+            affected = 0
+            for proxy_id in gone:
+                affected += self._db.execute(
+                    "SELECT COUNT(*) FROM profiles WHERE json_extract(proxy_json, '$.mode')='saved' "
+                    "AND json_extract(proxy_json, '$.proxy_id')=?", (proxy_id,)).fetchone()[0]
+                self._db.execute("DELETE FROM proxies WHERE id=?", (proxy_id,))
+            self._db.commit()
+        return {"added": added, "updated": updated, "removed": len(gone), "affected_profiles": affected}
 
     # ---------------------------------------------------------------- profiles
     def _next_seq(self) -> int:
