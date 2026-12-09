@@ -1,0 +1,84 @@
+{
+  "name": "fingerbrowser",
+  "productName": "FingerBrowser",
+  "version": "0.2.0",
+  "description": "Camoufox 指纹浏览器",
+  "author": "FingerBrowser",
+  "license": "MIT",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "dev": "electron .",
+    "runtime:win": "python3 scripts/build_runtime.py --target win-x64",
+    "pack:win": "electron-builder --win --x64",
+    "pack:linux": "electron-builder --linux --x64"
+  },
+  "devDependencies": {
+    "electron": "45.5.0",
+    "electron-builder": "^26.0.0"
+  },
+  "build": {
+    "appId": "app.fingerbrowser.desktop",
+    "productName": "FingerBrowser",
+    "copyright": "FingerBrowser",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "backend.js",
+      "loading.html",
+      "build/icon.png"
+    ],
+    "extraResources": [
+      {
+        "from": "../dist/runtime/${os}-${arch}/python",
+        "to": "python"
+      }
+    ],
+    "asar": true,
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "artifactName": "FingerBrowser-${version}-win-x64.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "FingerBrowser",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "include": "build/installer.nsh",
+      "artifactName": "FingerBrowser-Setup-${version}.${ext}",
+      "deleteAppDataOnUninstall": false
+    },
+    "linux": {
+      "target": [
+        "dir"
+      ],
+      "icon": "build/icon.png",
+      "category": "Network"
+    }
+  }
+}

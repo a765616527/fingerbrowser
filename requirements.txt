@@ -1,0 +1,7 @@
+camoufox[geoip]>=0.5.9
+fastapi>=0.110
+uvicorn[standard]>=0.29
+httpx[socks]>=0.27
+pydantic>=2.5
+platformdirs>=4
+tzdata; sys_platform == 'win32'

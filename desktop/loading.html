@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:" />
+<title>FingerBrowser</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #eef0f2; font-family: "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; color: #69717d; -webkit-app-region: drag; user-select: none; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; font-size: 13px; }
+  svg circle { transform-origin: 32px 32px; animation: turn 2.4s linear infinite; }
+  svg circle:nth-child(2) { animation-duration: 3.2s; animation-direction: reverse; }
+  svg circle:nth-child(3) { animation-duration: 4s; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { svg circle { animation: none; } }
+</style>
+</head>
+<body>
+  <svg width="64" height="64" viewBox="0 0 64 64" aria-hidden="true">
+    <circle cx="32" cy="32" r="8" fill="none" stroke="#0b7f75" stroke-width="3" stroke-linecap="round" stroke-dasharray="36 14" />
+    <circle cx="32" cy="32" r="16" fill="none" stroke="#0b7f75" stroke-width="3" stroke-linecap="round" stroke-dasharray="60 10 20 10" opacity=".75" />
+    <circle cx="32" cy="32" r="24" fill="none" stroke="#0b7f75" stroke-width="3" stroke-linecap="round" stroke-dasharray="90 14 30 16" opacity=".5" />
+  </svg>
+  <div>正在启动</div>
+</body>
+</html>
